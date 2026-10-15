@@ -11,6 +11,64 @@ import {
   SegmentObj,
 } from "../types/types";
 
+// Time zone for displaying timestamps, passed by the PhysioView Dashboard
+// (e.g., ?tz=America/New_York) only when timestamps are in UTC
+const DISPLAY_TZ = new URLSearchParams(window.location.search).get("tz");
+
+const formatTime = (ms: number): string => {
+  const date = new Date(ms);
+  if (DISPLAY_TZ) {
+    try {
+      return date.toLocaleTimeString("en-GB", {
+        timeZone: DISPLAY_TZ,
+        hour12: false,
+      });
+    } catch {
+      // Fall back to UTC if the time zone is invalid
+    }
+  }
+  return date.toUTCString().split(" ")[4];
+};
+
+// Label the UTC offset of a timestamp in DISPLAY_TZ, e.g., 'UTC-5' or
+// 'UTC+5:30'
+const formatUtcOffset = (ms: number, tz: string): string => {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "numeric",
+    day: "numeric",
+    hour: "numeric",
+    minute: "numeric",
+  }).formatToParts(new Date(ms));
+  const get = (type: string) =>
+    Number(parts.find((p) => p.type === type)?.value);
+  const local = Date.UTC(
+    get("year"), get("month") - 1, get("day"), get("hour"), get("minute"),
+  );
+  const mins = Math.round((local - Math.floor(ms / 60000) * 60000) / 60000);
+  if (mins === 0) return "UTC";
+  const h = Math.floor(Math.abs(mins) / 60);
+  const m = Math.abs(mins) % 60;
+  return `UTC${mins > 0 ? "+" : "-"}${h}${m ? `:${String(m).padStart(2, "0")}` : ""}`;
+};
+
+// Label the time zone of a segment's timestamps, e.g., 'UTC-5', or
+// 'UTC-5 / UTC-4' if they span a daylight saving time change
+const tzLabel = (xAxisData: (number | undefined)[]): string | null => {
+  const times = xAxisData.filter((t): t is number => t !== undefined);
+  if (!DISPLAY_TZ || times.length === 0) return null;
+  try {
+    const labels = [times[0], times[times.length - 1]].map((t) =>
+      formatUtcOffset(t, DISPLAY_TZ),
+    );
+    return [...new Set(labels)].join(" / ");
+  } catch {
+    return null;  // invalid time zone
+  }
+};
+
 const createChartOptions = ({
   xAxisData,
   initCardiacData,
@@ -28,6 +86,7 @@ const createChartOptions = ({
   handleChartClick,
   dataTypeX,
 }: ChartOptions): Highcharts.Options => {
+  const xAxisTz = dataTypeX === "Timestamp" ? tzLabel(xAxisData) : null;
   const addModeCoordinates: SavedBeat[] = allUserEdits.filter(
     (edit) => edit.editType === EDIT_TYPE_ADD,
   );
@@ -83,13 +142,12 @@ const createChartOptions = ({
     },
     xAxis: {
       title: {
-        text: dataTypeX,
+        text: xAxisTz ? `${dataTypeX} (${xAxisTz})` : dataTypeX,
       },
       labels: {
         formatter: function () {
           if (dataTypeX === "Timestamp") {
-            const date = new Date(this.value);
-            return date.toUTCString().split(" ")[4];
+            return formatTime(Number(this.value));
           } else {
             return String(this.value);
           }
@@ -130,10 +188,9 @@ const createChartOptions = ({
     tooltip: {
       enabled: isLabelOn,
       formatter: function () {
-        const date = new Date(this.x || 0);
         const dataType = dataTypeX === "Timestamp" ? "Time" : "Sample";
         const value =
-          dataType === "Time" ? date.toUTCString().split(" ")[4] : this.x;
+          dataType === "Time" ? formatTime(Number(this.x || 0)) : this.x;
         return `<b>${
           this.series.name
         }</b><br/>${dataType}: ${value} <br/>Amplitude: ${this.y?.toFixed(

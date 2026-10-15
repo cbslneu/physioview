@@ -10,6 +10,7 @@ from flirt.hrv import get_hrv_features
 from pathlib import Path
 from time import sleep
 from io import BytesIO
+from urllib.parse import urlencode
 from datetime import datetime
 from collections import defaultdict
 import dash_uploader as du
@@ -1491,6 +1492,10 @@ def get_callbacks(app):
                     'window_type': filter_window_type,
             }.items() if v is not None}
 
+            # Track whether timestamps are in UTC and can be displayed in the
+            # user's local time zone (Actiwave and E4 timestamps always are)
+            utc_ts = True
+
             # -- batch sources -----------------------------------------------
             if file_type == 'batch':
                 batch_file = Path(filepath)
@@ -1532,23 +1537,25 @@ def get_callbacks(app):
                         if (d3 is None) & (d4 is None) & (d5 is None):
                             data, acc = _core.io._setup_data(
                                 f, dtype, [d1, d2], temp_var, event_df,
-                                has_ts)
+                                has_ts, fs = fs)
                         # With acceleration data
                         else:
                             data, acc = _core.io._setup_data(
                                 f, dtype, [d1, d2, d3, d4, d5], temp_var,
-                                event_df, has_ts)
+                                event_df, has_ts, fs = fs)
                     else:
                         has_ts = False
                         # No acceleration data
                         if (d3 is None) & (d4 is None) & (d5 is None):
                             data, acc = _core.io._setup_data(
-                                f, dtype, [d2], temp_var, event_df, has_ts)
+                                f, dtype, [d2], temp_var, event_df, has_ts,
+                                fs = fs)
                         # With acceleration data
                         else:
                             data, acc = _core.io._setup_data(
                                 f, dtype, [d2, d3, d4, d5], temp_var,
-                                event_df, has_ts)
+                                event_df, has_ts, fs = fs)
+                    utc_ts = utc_ts and data.attrs.get('utc', False)
 
                     # Preprocess any acceleration data
                     if acc is not None:
@@ -1760,24 +1767,25 @@ def get_callbacks(app):
                         if (d3 is None) & (d4 is None) & (d5 is None):
                             data, acc = _core.io._setup_data(
                                 filepath, dtype, [d1, d2], temp_var,
-                                event_df, has_ts)
+                                event_df, has_ts, fs = fs)
                         # With acceleration data
                         else:
                             data, acc = _core.io._setup_data(
                                 filepath, dtype, [d1, d2, d3, d4, d5],
-                                temp_var, event_df, has_ts)
+                                temp_var, event_df, has_ts, fs = fs)
                     else:
                         has_ts = False
                         # No acceleration data
                         if (d3 is None) & (d4 is None) & (d5 is None):
                             data, acc = _core.io._setup_data(
                                 filepath, dtype, [d2], temp_var,
-                                event_df, has_ts)
+                                event_df, has_ts, fs = fs)
                         # With acceleration data
                         else:
                             data, acc = _core.io._setup_data(
                                 filepath, dtype, [d2, d3, d4, d5], temp_var,
-                                event_df, has_ts)
+                                event_df, has_ts, fs = fs)
+                    utc_ts = data.attrs.get('utc', False)
 
                 # Update progress bar: 50%
                 perc = (3 / total_progress) * 100
@@ -1914,6 +1922,7 @@ def get_callbacks(app):
             memory['downsampled fs'] = ds_fs if ds else fs
             memory['filename'] = filename
             memory['duration'] = preprocessor.duration
+            memory['utc timestamps'] = utc_ts
             memory['event durations'] = event_durations
 
             # Update progress bar: 100%
@@ -2349,7 +2358,8 @@ def get_callbacks(app):
          State('artifact-method', 'value'),
          State('artifact-tol', 'value'),
          State('temperature-load', 'data'),
-         State('eda-valid-min', 'value'),],
+         State('eda-valid-min', 'value'),
+         State('client-timezone', 'data')],
         prevent_initial_call = True
     )
     def update_signal_plots(memory, selected_segment, selected_subject,
@@ -2358,7 +2368,7 @@ def get_callbacks(app):
                             revert_corrections_n, beats_edited, all_subjects,
                             all_events, beat_correction_status, segment_size,
                             filter_on, segments, artifact_method, artifact_tol,
-                            temp_data, eda_min):
+                            temp_data, eda_min, client_tz):
         """Update the raw data plot based on the selected segment view."""
         if memory is None:
             raise PreventUpdate
@@ -2691,6 +2701,30 @@ def get_callbacks(app):
                 reject_corrections_hidden = True
                 revert_corrections_hidden = True
 
+            # Show elapsed time as a clock starting from 00:00:00 instead
+            # of datetimes anchored at 1970-01-01
+            if ts_col is not None and _core.io._is_elapsed(signal[ts_col]):
+                elapsed_fmt = '%H:%M:%S.%L'
+                signal_plots.update_xaxes(
+                    tickformat = elapsed_fmt, hoverformat = elapsed_fmt)
+                signal_plots.update_annotations(
+                    selector = dict(text = x_axis_label),
+                    text = 'Elapsed Time')
+
+            # Otherwise show UTC timestamps in the user's time zone
+            elif ts_col is not None and client_tz and \
+                    memory.get('utc timestamps', False):
+                try:
+                    tz_label = _core.visualization._utc_offset_label(
+                        signal_plots.layout.xaxis.range, client_tz)
+                    signal_plots = _core.visualization._localize_fig_times(
+                        signal_plots, client_tz)
+                    signal_plots.update_annotations(
+                        selector = dict(text = x_axis_label),
+                        text = f'{x_axis_label} ({tz_label})')
+                except Exception:
+                    print(traceback.format_exc())  # fall back to UTC
+
             plot_displayed = True
 
             return [signal_plots, selected_segment, prev_tt_open, next_tt_open,
@@ -2815,13 +2849,13 @@ def get_callbacks(app):
                 with zipfile.ZipFile(output_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
                     for i, file_path in enumerate(files2export):
                         file_name = file_path.name
-                        with open(file_path, 'rb') as f:
-                            zf.writestr(file_name, f.read())
+                        zf.writestr(
+                            file_name, _core.io._export_bytes(file_path))
 
-                            # Update progress bar with each file
-                            perc = (i + 1) / len(files2export) * 100
-                            set_progress((perc, f'{perc:.0f}%'))
-                            sleep(0.5)
+                        # Update progress bar with each file
+                        perc = (i + 1) / len(files2export) * 100
+                        set_progress((perc, f'{perc:.0f}%'))
+                        sleep(0.5)
 
                 # Save zip file
                 output_zip.seek(0)
@@ -2981,12 +3015,14 @@ def get_callbacks(app):
          Input('ok-beat-edits', 'n_clicks'),
          Input('cancel-beat-edits', 'n_clicks'),
          State('data-dropdown', 'value'),
-         State('event-dropdown', 'value')],
+         State('event-dropdown', 'value'),
+         State('memory-db', 'data'),
+         State('client-timezone', 'data')],
         prevent_initial_call = True
     )
     def toggle_beat_editor(beat_editor_clicked, apply_beats_clicked,
                            beat_editor_cancel_clicked, selected_subject,
-                           selected_event):
+                           selected_event, memory, client_tz):
         """Open or close the Beat Editor modal."""
         clicked = ctx.triggered_id
 
@@ -3044,9 +3080,14 @@ def get_callbacks(app):
                 apply_disabled = True
             else:
                 if _core.beat_editing._check_beat_editor_status():
+                    # Show UTC timestamps in the user's time zone
+                    src = 'http://localhost:3000'
+                    if client_tz and memory and \
+                            memory.get('utc timestamps', False):
+                        src += '?' + urlencode({'tz': client_tz})
                     content = html.Iframe(
                         id = 'beat-editor-iframe',
-                        src = 'http://localhost:3000',
+                        src = src,
                         style = {'width': '100%', 'height': '525px',
                                  'border': 'none', 'overflow': 'hidden'},
                     )
@@ -3568,4 +3609,12 @@ def get_callbacks(app):
         Output('beat-editor-iframe-listener', 'data'),
         Input('beat-editor-modal', 'is_open'),
         prevent_initial_call = True
+    )
+
+    # == Get the user's time zone for displaying timestamps ==================
+    app.clientside_callback(
+        ClientsideFunction(
+            namespace = 'clientside', function_name = 'getTimezone'),
+        Output('client-timezone', 'data'),
+        Input('client-timezone', 'id')
     )

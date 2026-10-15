@@ -166,6 +166,40 @@ def _blank_fig(context) -> go.Figure:
                            x = 0.5, y = 0.5, showarrow = False)
     return fig
 
+def _localize_fig_times(fig: go.Figure, tz: str) -> go.Figure:
+    """Convert a figure's UTC datetime x-values and x-axis ranges to the
+    given IANA time zone (e.g., 'America/New_York') for display."""
+    def __to_tz(x) -> np.ndarray:
+        ts = pd.Series(pd.to_datetime(np.asarray(x), errors = 'coerce'))
+        return ts.dt.tz_localize('UTC').dt.tz_convert(tz) \
+            .dt.tz_localize(None).to_numpy()
+
+    for trace in fig.data:
+        if trace.x is not None and len(trace.x) > 0:
+            trace.x = __to_tz(trace.x)
+    for ax in [k for k in fig.layout if k.startswith('xaxis')]:
+        rng = fig.layout[ax].range
+        if rng is not None:
+            fig.layout[ax].range = [
+                pd.Timestamp(t).isoformat() for t in __to_tz(rng)]
+    return fig
+
+def _utc_offset_label(times, tz: str) -> str:
+    """Label the UTC offset(s) of UTC datetimes in the given IANA time zone,
+    e.g., 'UTC-5', 'UTC+5:30', or 'UTC-5 / UTC-4' if they span a daylight
+    saving time change."""
+    ts = pd.Series(pd.to_datetime(np.asarray(times), errors = 'coerce')) \
+        .dropna().dt.tz_localize('UTC').dt.tz_convert(tz)
+    labels = []
+    for t in ts:
+        mins = int(t.utcoffset().total_seconds() // 60)
+        h, m = divmod(abs(mins), 60)
+        label = 'UTC' if mins == 0 else \
+            f'UTC{"+" if mins > 0 else "-"}{h}' + (f':{m:02d}' if m else '')
+        if label not in labels:
+            labels.append(label)
+    return ' / '.join(labels)
+
 def _blank_table() -> dbc.Table:
     """Display the default blank table."""
     summary = pd.DataFrame({

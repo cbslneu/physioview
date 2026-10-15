@@ -221,13 +221,102 @@ def _parse_temp_csv(contents: str) -> pd.DataFrame:
     buf = StringIO(raw.decode('utf-8'))
     return pd.read_csv(buf)
 
-def _convert_timestamps(ts: pd.Series) -> pd.Series:
+def _infer_elapsed_unit(ts: pd.Series, fs: Union[int, float]) -> Union[str, None]:
+    """Infer the unit (s, ms, µs, or ns) of an elapsed time column by
+    comparing its median step size to the sampling rate."""
+    vals = pd.to_numeric(ts, errors = 'coerce')
+    if len(vals) < 2 or vals.isna().any():
+        return None
+    step = np.median(np.diff(vals.to_numpy(dtype = float)))
+    if step <= 0:
+        return None
+    ratio = step * fs  # ~1 if elapsed time is in seconds
+    for unit, scale in (('s', 1), ('ms', 1e3), ('us', 1e6), ('ns', 1e9)):
+        if 0.5 < ratio / scale < 2:
+            return unit
+    return None
+
+def _is_elapsed(ts: pd.Series) -> bool:
+    """Check whether a timestamps column holds elapsed time, i.e.,
+    datetimes anchored at the Unix epoch by `_convert_timestamps()`."""
+    converted = pd.to_datetime(ts, errors = 'coerce').dropna()
+    return not converted.empty and converted.iloc[0].year == 1970
+
+def _to_elapsed_seconds(ts: pd.Series) -> pd.Series:
+    """Convert epoch-anchored datetimes back to elapsed time in seconds."""
+    return (pd.to_datetime(ts) - pd.Timestamp(0)).dt.total_seconds()
+
+def _is_elapsed_col(col: pd.Series) -> bool:
+    """Check whether a DataFrame column holds epoch-anchored datetimes,
+    either as datetime64 values or as strings read from a CSV file."""
+    s = col.dropna()
+    if s.empty:
+        return False
+    if pd.api.types.is_datetime64_any_dtype(s):
+        return _is_elapsed(s)
+    return s.dtype == object and \
+        s.astype(str).str.startswith('1970-01-01').all()
+
+def _restore_elapsed(df: pd.DataFrame) -> pd.DataFrame:
+    """Convert any epoch-anchored datetime columns in a DataFrame back to
+    elapsed time in seconds for export."""
+    for col in df.columns:
+        if _is_elapsed_col(df[col]):
+            df[col] = _to_elapsed_seconds(df[col])
+    return df
+
+def _is_utc(ts: pd.Series) -> bool:
+    """Check whether raw timestamps refer to an absolute point in time, i.e.,
+    Unix timestamps or ISO8601 strings with a UTC offset, such that their
+    converted values from `_convert_timestamps()` are in UTC. Naive ISO8601
+    strings are assumed to already be in local time."""
+    if _check_unix(ts) is not None:
+        return True
+    if pd.api.types.is_numeric_dtype(ts):
+        return False  # elapsed time
+    return ts.dropna().astype(str).str.strip().str.contains(
+        r'(?:Z|[+-]\d{2}:?\d{2})$').all()
+
+def _scale_ecg_for_display(data: pd.DataFrame, dtype: str) -> pd.DataFrame:
+    """Return a copy of ECG data converted to millivolts for display if it
+    appears to be in microvolts. The central 99% of ECG values spans at most
+    a few mV but hundreds of µV or more, so a span above 50 indicates µV."""
+    sig_cols = [c for c in ('Filtered', dtype) if c in data.columns]
+    if dtype != 'ECG' or not sig_cols:
+        return data
+    vals = pd.to_numeric(data[sig_cols[0]], errors = 'coerce').dropna()
+    if vals.empty:
+        return data
+    lo, hi = np.percentile(vals, [0.5, 99.5])
+    if hi - lo <= 50:
+        return data
+    scaled = data.copy()
+    scaled[sig_cols] = scaled[sig_cols] / 1000
+    return scaled
+
+def _convert_timestamps(
+    ts: pd.Series,
+    fs: Optional[Union[int, float]] = None
+) -> pd.Series:
     """Convert a Series of timestamps to tz-naive UTC datetime64[ns]. Handles
-    Unix timestamps (seconds or milliseconds) and ISO8601 strings."""
+    Unix timestamps (seconds or milliseconds) and ISO8601 strings. If `fs` is
+    given, numeric elapsed time (in s, ms, µs, or ns) is also accepted and
+    converted to datetimes anchored at the Unix epoch (1970-01-01)."""
     unix_format = _check_unix(ts)
     if unix_format is not None:
         converted = pd.to_datetime(ts, unit = unix_format)
         return converted
+
+    # Parse numeric elapsed time
+    if fs is not None and pd.api.types.is_numeric_dtype(ts):
+        elapsed_unit = _infer_elapsed_unit(ts, fs)
+        if elapsed_unit is None:
+            raise ValueError(
+                'Elapsed time values do not match the sampling rate. Please '
+                'ensure the sampling rate is correct and that elapsed time '
+                'is given in seconds, milliseconds, microseconds, or '
+                'nanoseconds.')
+        return pd.to_datetime(ts, unit = elapsed_unit)
 
     # Parse ISO8601 strings
     converted = pd.to_datetime(ts, errors = 'coerce', format = 'ISO8601')
@@ -248,6 +337,7 @@ def _setup_data(
     temp_var: Optional[str] = None,
     event_data: Optional[pd.DataFrame] = None,
     has_ts: bool = True,
+    fs: Optional[Union[int, float]] = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Read and map columns of uploaded CSV data to variables."""
     if not has_ts and event_data is not None:
@@ -285,8 +375,10 @@ def _setup_data(
     df.rename(columns = rename_map, inplace = True)
 
     # Convert timestamps to datetime format
+    utc = False
     if has_ts:
-        df['Timestamp'] = _convert_timestamps(df['Timestamp'])
+        utc = _is_utc(df['Timestamp'])
+        df['Timestamp'] = _convert_timestamps(df['Timestamp'], fs)
         ts_col = 'Timestamp'
 
     # Insert 'Sample column' if no timestamp
@@ -299,6 +391,7 @@ def _setup_data(
     if 'temp' in df.columns.str.lower():
         data_cols.append('Temp')
     data = df[data_cols]
+    data.attrs['utc'] = utc  # whether timestamps can be shown in local time
 
     # Build acceleration DataFrame
     acc = None
@@ -534,7 +627,7 @@ def _make_excel(
 
             # Write all other CSV files
             else:
-                df = pd.read_csv(file_path)
+                df = _restore_elapsed(pd.read_csv(file_path))
                 if 'cleaned' in str(file_path):
                     fname = file_path.stem.split('_')[-2]
                 else:
@@ -563,6 +656,16 @@ def _make_excel(
     out.seek(0)
     return out
 
+def _export_bytes(file_path: Path) -> bytes:
+    """Read a file for export, converting any elapsed time columns in a CSV
+    file back to seconds."""
+    if Path(file_path).suffix == '.csv':
+        df = pd.read_csv(file_path)
+        if any(_is_elapsed_col(df[c]) for c in df.columns):
+            return _restore_elapsed(df).to_csv(index = False).encode()
+    with open(file_path, 'rb') as f:
+        return f.read()
+
 def _make_zip(
     files: list[Path],
     set_progress: Callable[[tuple[Union[int, float], str]], None] = None,
@@ -579,9 +682,7 @@ def _make_zip(
     out = BytesIO()
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:
         for i, file_path in enumerate(files):
-            file_name = file_path.name
-            with open(file_path, 'rb') as f:
-                zf.writestr(file_name, f.read())
+            zf.writestr(file_path.name, _export_bytes(file_path))
 
             # If set_progress, update progress
             if set_progress is not None:

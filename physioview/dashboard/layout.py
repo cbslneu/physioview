@@ -15,6 +15,7 @@ layout = html.Div(id = 'main', children = [
         dcc.Store(id = 'temperature-load', storage_type = 'memory'),
         dcc.Store(id = 'event-load', storage_type = 'memory'),
         dcc.Store(id = 'memory-db', storage_type = 'memory'),
+        dcc.Store(id = 'client-timezone', storage_type = 'memory'),
         html.Span(className = 'h5',
                   children = ['Welcome to PhysioView']),
         html.P(children = [
