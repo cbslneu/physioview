@@ -13,13 +13,16 @@ set -u
 # no matter where it is invoked from.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-VENV_PY="$ROOT/venv/bin/python"
 FRONTEND_DIR="$ROOT/beat-editor/frontend"
 BACKEND_DIR="$ROOT/beat-editor/backend"
 
 # --- Sanity checks ----------------------------------------------------------
-if [ ! -x "$VENV_PY" ]; then
-    echo "ERROR: virtualenv Python not found at $VENV_PY"
+if [ -x "$ROOT/venv/bin/python" ]; then
+    VENV_PY="$ROOT/venv/bin/python"
+elif [ -x "$ROOT/venv/Scripts/python.exe" ]; then
+    VENV_PY="$ROOT/venv/Scripts/python.exe"
+else
+    echo "ERROR: virtualenv Python not found under $ROOT/venv"
     echo "       Run ./setup.sh first to create the venv and install dependencies."
     exit 1
 fi

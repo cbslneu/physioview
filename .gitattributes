@@ -1,0 +1,2 @@
+# Keep LF line endings in shell scripts so they run in bash on every platform
+*.sh text eol=lf
