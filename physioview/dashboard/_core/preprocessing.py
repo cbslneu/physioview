@@ -51,10 +51,21 @@ class Preprocessor:
                 'filt_type': 'Butterworth bandpass filter'}
         },
         'PPG': {
-            'filt_method': 'filter_signal',
-            'lowcut': 0.5, 'highcut': 10, 'order': 4, 'window_len': 0.5,
-            'filt_type': 'Chebyshev Type II filter with moving average '
-                         'smoothing'
+            'msptdfast': {
+                'filt_method': 'charlton_bandpass',
+                'highpass_stop': 0.60, 'highpass_pass': 1.02,
+                'lowpass_pass': 6.93, 'lowpass_stop': 10.0, 'rs': 40,
+                'filt_type': 'FIR bandpass filter (Charlton et al., 2025)'},
+            'erma': {
+                'filt_method': 'filter_signal',
+                'lowcut': 0.5, 'highcut': 10, 'order': 4, 'window_len': 0.5,
+                'filt_type': 'Chebyshev Type II filter with moving average '
+                             'smoothing'},
+            'adaptive_threshold': {
+                'filt_method': 'filter_signal',
+                'lowcut': 0.5, 'highcut': 10, 'order': 4, 'window_len': 0.5,
+                'filt_type': 'Chebyshev Type II filter with moving average '
+                             'smoothing'}
         },
         'EDA': {
             'filt_method': 'filter_signal',
@@ -403,16 +414,18 @@ class Preprocessor:
             'PPG': ('physioview.pipeline.PPG', 'Filters'),
             'EDA': ('physioview.pipeline.EDA', 'Filters')}
 
-        # Get the default filter parameters
-        if self.dtype == 'ECG':
-            params = self.DEFAULT_FILTER_PARAMS['ECG'][self.peak_detector]
+        # Get the default filter parameters for the cardiac beat detector
+        if self.dtype in ('ECG', 'PPG'):
+            params = self.DEFAULT_FILTER_PARAMS[self.dtype][self.peak_detector]
         else:
             params = self.DEFAULT_FILTER_PARAMS[self.dtype]
         filter_kwargs = {k: v for k, v in params.items()
                          if k not in ('filt_type', 'filt_method')}
 
-        # Update with any user-customized filter parameters
-        filter_kwargs.update(self.filter_kwargs)
+        # Update with any user-customized filter parameters, ignoring any
+        # that the selected filter does not take
+        filter_kwargs.update({k: v for k, v in self.filter_kwargs.items()
+                              if k in filter_kwargs})
 
         # Get the filter method from the signal type's Filters class
         filt_method = params.get('filt_method', 'filter_signal')
@@ -428,7 +441,7 @@ class Preprocessor:
         """Get the default peak detector for the signal type."""
         peak_detector = {
             'ECG': 'manikandan',
-            'PPG': 'adaptive_threshold',
+            'PPG': 'msptdfast',
             'EDA': 'threshold'
         }
         return peak_detector.get(self.dtype)
@@ -521,7 +534,7 @@ class Preprocessor:
 
             # Get the method by name
             # - ECG: 'manikandan' (default), 'pantompkins', 'engzee', 'nabian'
-            # - PPG: 'adaptive_threshold' (default), 'erma'
+            # - PPG: 'msptdfast' (default), 'erma', 'adaptive_threshold'
             # - EDA: 'threshold' (default), 'nabian'
             beat_detection_method = getattr(DetectorClass, self.peak_detector)
             peaks = beat_detection_method(signal)

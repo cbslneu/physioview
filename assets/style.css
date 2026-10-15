@@ -567,7 +567,8 @@ h6 {
     font-size: 10pt;
 }
 #lower-cutoff-div, #upper-cutoff-div, #filter-order-div, #filter-rp-div, #filter-rs-div, 
-#filter-window-len-div, #filter-length-div, #filter-window-type-div {
+#filter-window-len-div, #filter-length-div, #filter-window-type-div,
+#filter-hp-stop-div, #filter-hp-pass-div, #filter-lp-pass-div, #filter-lp-stop-div {
     display: inline-flex;
     align-items: center;
     gap: 0.5em;

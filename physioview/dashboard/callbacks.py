@@ -26,6 +26,17 @@ temp_path = root / 'temp'
 render_dir = temp_path / '_render'
 beat_editor_dir = root / 'beat-editor'
 
+# Beat detector options for each cardiac signal type
+ECG_BEAT_DETECTORS = [
+    {'label': 'Manikandan & Soman (2012)', 'value': 'manikandan'},
+    {'label': 'Engels & Zeelenberg (1979)', 'value': 'engzee'},
+    {'label': 'Nabian et al. (2018)', 'value': 'nabian'},
+    {'label': 'Pan & Tompkins (1985)', 'value': 'pantompkins'}]
+PPG_BEAT_DETECTORS = [
+    {'label': 'MSPTDfast (Charlton et al., 2025)', 'value': 'msptdfast'},
+    {'label': 'ERMA (Elgendi et al., 2013)', 'value': 'erma'},
+    {'label': 'HeartPy (van Gent et al., 2019)', 'value': 'adaptive_threshold'}]
+
 # TODO: Refactor into a separate module with the run_pipeline() long callback
 def _preprocess_cardiac_by_event(
     preprocessor: _core.Preprocessor,
@@ -444,27 +455,20 @@ def get_callbacks(app):
             preprocess_data_hidden = False
             beat_detector_settings_hidden = False
             artifact_settings_hidden = False
-            beat_detectors = [
-                {'label': 'Elgendi et al. (2013)', 'value': 'erma'},
-                {'label': 'Van Gent et al. (2018)', 'value': 'adaptive_threshold'}]
-            default_beat_detector = 'adaptive_threshold'
+            beat_detectors = PPG_BEAT_DETECTORS
+            default_beat_detector = 'msptdfast'
         elif ctx.triggered_id == 'data-types' and dtype in ('PPG', 'ECG'):
-            fs = 500
             eda_preprocess_hidden = True
             preprocess_data_hidden = False
             beat_detector_settings_hidden = False
             artifact_settings_hidden = False
             if dtype == 'PPG':
-                beat_detectors = [
-                    {'label': 'Elgendi et al. (2013)', 'value': 'erma'},
-                    {'label': 'Van Gent et al. (2018)', 'value': 'adaptive_threshold'}]
-                default_beat_detector = 'adaptive_threshold'
+                fs = 64
+                beat_detectors = PPG_BEAT_DETECTORS
+                default_beat_detector = 'msptdfast'
             else:
-                beat_detectors = [
-                    {'label': 'Manikandan & Soman (2012)', 'value': 'manikandan'},
-                    {'label': 'Engels & Zeelenberg (1979)', 'value': 'engzee'},
-                    {'label': 'Nabian et al. (2018)', 'value': 'nabian'},
-                    {'label': 'Pan & Tompkins (1985)', 'value': 'pantompkins'}]
+                fs = 500
+                beat_detectors = ECG_BEAT_DETECTORS
                 default_beat_detector = 'manikandan'
 
         # When loading a config, these values come from the config file
@@ -595,7 +599,13 @@ def get_callbacks(app):
          Output('filter-length', 'value', allow_duplicate = True),
          Output('filter-window-type-div', 'hidden'),
          Output('filter-window-type', 'value', allow_duplicate = True),
-         Output('selected-filter', 'children')],
+         Output('selected-filter', 'children'),
+         Output('upper-cutoff-div', 'hidden'),
+         Output('filter-band-edges-div', 'hidden'),
+         Output('filter-hp-stop', 'value', allow_duplicate = True),
+         Output('filter-hp-pass', 'value', allow_duplicate = True),
+         Output('filter-lp-pass', 'value', allow_duplicate = True),
+         Output('filter-lp-stop', 'value', allow_duplicate = True)],
         [Input('memory-load', 'data'),
          Input('data-types', 'value'),
          Input('e4-data-types', 'value'),
@@ -621,7 +631,7 @@ def get_callbacks(app):
                 raise PreventUpdate
 
         filter_params = _core.Preprocessor.DEFAULT_FILTER_PARAMS[selected_dtype]
-        if selected_dtype == 'ECG':
+        if selected_dtype in ('ECG', 'PPG'):
             if beat_detector not in filter_params:
                 raise PreventUpdate
             filter_params = filter_params[beat_detector]
@@ -633,15 +643,19 @@ def get_callbacks(app):
         window_len = filter_params.get('window_len')
         filter_length = filter_params.get('filter_length')
         window_type = filter_params.get('window_type')
+        band_edges = [filter_params.get(e) for e in (
+            'highpass_stop', 'highpass_pass', 'lowpass_pass', 'lowpass_stop')]
         filt_type = filter_params.get('filt_type', 'No filter selected.')
 
         hide_lowcut = True if lowcut is None else False
+        hide_highcut = highcut is None
         hide_order = True if order is None else False
         hide_rp = True if rp is None else False
         hide_rs = True if rs is None else False
         hide_window_len = True if window_len is None else False
         hide_filter_length = True if filter_length is None else False
         hide_window_type = True if window_type is None else False
+        hide_band_edges = band_edges[0] is None
 
         # Prevent default filter values from overwriting config file's values
         trig = ctx.triggered_id
@@ -650,17 +664,20 @@ def get_callbacks(app):
         if toggle_config_on and trig in auto_triggers:
             lowcut = highcut = order = rp = rs = no_update
             window_len = filter_length = window_type = no_update
+            band_edges = [no_update] * len(band_edges)
 
         return [hide_lowcut, lowcut, highcut, hide_order, order,
                 hide_rp, rp, hide_rs, rs, hide_window_len, window_len,
                 hide_filter_length, filter_length,
-                hide_window_type, window_type, filt_type]
+                hide_window_type, window_type, filt_type, hide_highcut,
+                hide_band_edges, *band_edges]
 
     # === Close filter customization modal =====================================
     @app.callback(
         [Output('filter-customization-modal', 'is_open', allow_duplicate = True),
          Output('empty-param-error-div', 'hidden'),
-         Output('lowcut-highcut-error-div', 'hidden')],
+         Output('lowcut-highcut-error-div', 'hidden'),
+         Output('band-edges-error-div', 'hidden')],
         [Input('apply-filter-btn', 'n_clicks'),
          Input('cancel-config-btn', 'n_clicks'),
          Input('reset-to-default-btn', 'n_clicks')],
@@ -679,21 +696,31 @@ def get_callbacks(app):
          State('filter-length-div', 'hidden'),
          State('filter-length', 'value'),
          State('filter-window-type-div', 'hidden'),
-         State('filter-window-type', 'value')],
+         State('filter-window-type', 'value'),
+         State('filter-band-edges-div', 'hidden'),
+         State('filter-hp-stop', 'value'),
+         State('filter-hp-pass', 'value'),
+         State('filter-lp-pass', 'value'),
+         State('filter-lp-stop', 'value'),
+         State('sampling-rate', 'value')],
         prevent_initial_call = True
     )
     def close_filter_customization_modal(n_apply, n_cancel, n_reset, hide_lowcut, lowcut, hide_highcut, highcut, \
         hide_order, order, hide_rp, rp, hide_rs, rs, hide_window_len, window_len, hide_filter_length, \
-            filter_length, hide_window_type, window_type):
+            filter_length, hide_window_type, window_type, hide_band_edges,
+            hp_stop, hp_pass, lp_pass, lp_stop, fs):
         """Close the filter customization modal and validate the filter parameters."""
 
         trig = ctx.triggered_id
 
         if trig == 'reset-to-default-btn':
-            return True, True, True
+            return True, True, True, True
 
         if trig == 'cancel-config-btn':
-            return False, True, True
+            return False, True, True, True
+
+        band_edges = [hp_stop, hp_pass, lp_pass, lp_stop]
+        band_edges_empty = not hide_band_edges and None in band_edges
 
         lowcut_empty = True if not hide_lowcut and lowcut is None else False
         highcut_empty = True if not hide_highcut and highcut is None else False
@@ -704,15 +731,21 @@ def get_callbacks(app):
         filter_length_empty = True if not hide_filter_length and filter_length is None else False
         window_type_empty = True if not hide_window_type and window_type is None else False
 
-        hide_empty_param_error = not any([lowcut_empty, highcut_empty, order_empty, rp_empty, rs_empty, window_len_empty, filter_length_empty, window_type_empty])
+        hide_empty_param_error = not any([lowcut_empty, highcut_empty, order_empty, rp_empty, rs_empty, window_len_empty, filter_length_empty, window_type_empty, band_edges_empty])
         if hide_empty_param_error:
             hide_lowcut_highcut_error = False if not hide_lowcut and not hide_highcut and lowcut >= highcut else True
+
+            # Band edges must increase and stay below the Nyquist frequency
+            edges_increase = all(a < b for a, b in zip(band_edges, band_edges[1:]))
+            below_nyquist = fs is None or lp_stop < fs / 2
+            hide_band_edges_error = hide_band_edges or (edges_increase and below_nyquist)
         else:
             hide_lowcut_highcut_error = True
+            hide_band_edges_error = True
 
-        open_modal = False if hide_empty_param_error and hide_lowcut_highcut_error else True
+        open_modal = not (hide_empty_param_error and hide_lowcut_highcut_error and hide_band_edges_error)
 
-        return [open_modal, hide_empty_param_error, hide_lowcut_highcut_error]
+        return [open_modal, hide_empty_param_error, hide_lowcut_highcut_error, hide_band_edges_error]
 
     # === Validate event timestamps file if provided =========================
     @app.callback(
@@ -944,6 +977,10 @@ def get_callbacks(app):
          Output('filter-window-len', 'value', allow_duplicate = True),
          Output('filter-length', 'value', allow_duplicate = True),
          Output('filter-window-type', 'value', allow_duplicate = True),
+         Output('filter-hp-stop', 'value', allow_duplicate = True),
+         Output('filter-hp-pass', 'value', allow_duplicate = True),
+         Output('filter-lp-pass', 'value', allow_duplicate = True),
+         Output('filter-lp-stop', 'value', allow_duplicate = True),
          Output('toggle-event-segmentation', 'on', allow_duplicate = True),
          Output('event-segmentation-options', 'value',
                 allow_duplicate = True)],
@@ -1003,6 +1040,8 @@ def get_callbacks(app):
         filter_window_len = no_update
         filter_length = no_update
         filter_window_type = no_update
+        filter_highpass_stop = filter_highpass_pass = no_update
+        filter_lowpass_pass = filter_lowpass_stop = no_update
         segment_by_event = no_update
         segment_event_by = no_update
 
@@ -1015,13 +1054,7 @@ def get_callbacks(app):
                 hide_data_vars = True
                 hide_preprocess = False
                 dtype = 'ECG'
-                beat_detectors = [
-                    {'label': 'Manikandan & Soman (2012)',
-                     'value': 'manikandan'},
-                    {'label': 'Engels & Zeelenberg (1979)', 'value': 'engzee'},
-                    {'label': 'Nabian et al. (2018)', 'value': 'nabian'},
-                    {'label': 'Pan & Tompkins (1985)', 'value': 'pantompkins'}
-                ]
+                beat_detectors = ECG_BEAT_DETECTORS
                 default_beat_detector = 'manikandan'
                 if toggle_config_on:
                     seg_size = configs['segment size']
@@ -1119,13 +1152,8 @@ def get_callbacks(app):
             # Restore the beat detector and its options for cardiac data
             saved_detector = configs.get('beat detector')
             if saved_detector and dtype in ('ECG', 'PPG', 'BVP'):
-                beat_detectors = [
-                    {'label': 'Manikandan & Soman (2012)',
-                     'value': 'manikandan'},
-                    {'label': 'Engels & Zeelenberg (1979)', 'value': 'engzee'},
-                    {'label': 'Nabian et al. (2018)', 'value': 'nabian'},
-                    {'label': 'Pan & Tompkins (1985)', 'value': 'pantompkins'}
-                ]
+                beat_detectors = ECG_BEAT_DETECTORS if dtype == 'ECG' \
+                    else PPG_BEAT_DETECTORS
                 default_beat_detector = saved_detector
 
             # Restore advanced filter settings, if present
@@ -1139,6 +1167,10 @@ def get_callbacks(app):
                 filter_window_len = filt.get('window_len')
                 filter_length = filt.get('filter_length')
                 filter_window_type = filt.get('window_type')
+                filter_highpass_stop = filt.get('highpass_stop')
+                filter_highpass_pass = filt.get('highpass_pass')
+                filter_lowpass_pass = filt.get('lowpass_pass')
+                filter_lowpass_stop = filt.get('lowpass_stop')
 
             # Restore event-based segmentation
             segment_by_event = configs.get('segment by event', no_update)
@@ -1197,7 +1229,8 @@ def get_callbacks(app):
             # peak detection mode + advanced filter settings
             peak_detection_mode, filter_lowcut, filter_highcut,
             filter_order, filter_rp, filter_rs, filter_window_len,
-            filter_length, filter_window_type,
+            filter_length, filter_window_type, filter_highpass_stop,
+            filter_highpass_pass, filter_lowpass_pass, filter_lowpass_stop,
 
             # event-based segmentation
             segment_by_event, segment_event_by
@@ -1298,7 +1331,11 @@ def get_callbacks(app):
          State('scr-amp-thresh', 'value'),
          State('eda-valid-min', 'value'),
          State('eda-valid-max', 'value'),
-         State('config-filename', 'value')],
+         State('config-filename', 'value'),
+         State('filter-hp-stop', 'value'),
+         State('filter-hp-pass', 'value'),
+         State('filter-lp-pass', 'value'),
+         State('filter-lp-stop', 'value')],
         prevent_initial_call = True
     )
     def write_confirm_config(n, data, dtype, fs, d1, d2, d3, d4, d5,
@@ -1309,7 +1346,9 @@ def get_callbacks(app):
                              filter_rp, filter_rs, filter_window_len,
                              filter_length, filter_window_type, temp_on,
                              temp_var, scr_detector, min_peak_amp, eda_min,
-                             eda_max, filename):
+                             eda_max, filename, filter_highpass_stop,
+                             filter_highpass_pass, filter_lowpass_pass,
+                             filter_lowpass_stop):
         """Export the configuration file."""
         if n:
             headers = None
@@ -1338,6 +1377,10 @@ def get_callbacks(app):
                 'window_len': filter_window_len,
                 'filter_length': filter_length,
                 'window_type': filter_window_type,
+                'highpass_stop': filter_highpass_stop,
+                'highpass_pass': filter_highpass_pass,
+                'lowpass_pass': filter_lowpass_pass,
+                'lowpass_stop': filter_lowpass_stop,
             }
             json_object = _core.io._create_configs(
                 device, dtype, fs, seg_size, artifact_method, artifact_tol,
@@ -1391,6 +1434,10 @@ def get_callbacks(app):
             State('scr-amp-thresh', 'value'),
             State('eda-valid-min', 'value'),
             State('eda-valid-max', 'value'),
+            State('filter-hp-stop', 'value'),
+            State('filter-hp-pass', 'value'),
+            State('filter-lp-pass', 'value'),
+            State('filter-lp-stop', 'value'),
         ],
         background = True,
         running = [
@@ -1414,7 +1461,9 @@ def get_callbacks(app):
                      filter_lowcut, filter_highcut, filter_order,
                      filter_rp, filter_rs, filter_window_len, filter_len,
                      filter_window_type, scr_detector, min_peak_amp,
-                     eda_min, eda_max):
+                     eda_min, eda_max, filter_highpass_stop,
+                     filter_highpass_pass, filter_lowpass_pass,
+                     filter_lowpass_stop):
         """Read Actiwave Cardio, Empatica E4, or CSV-formatted data, save
         the data to the local memory, and load the progress spinner."""
 
@@ -1490,6 +1539,10 @@ def get_callbacks(app):
                     'window_len': filter_window_len,
                     'filter_length': filter_len,
                     'window_type': filter_window_type,
+                    'highpass_stop': filter_highpass_stop,
+                    'highpass_pass': filter_highpass_pass,
+                    'lowpass_pass': filter_lowpass_pass,
+                    'lowpass_stop': filter_lowpass_stop,
             }.items() if v is not None}
 
             # Track whether timestamps are in UTC and can be displayed in the
@@ -2057,6 +2110,9 @@ def get_callbacks(app):
 
             ds, _, _, _, ds_fs = _core.io._downsample_data(
                 data, fs, data_type, beats_ix, artifacts_ix)
+
+            # Show any ECG in microvolts as millivolts in the Beat Editor
+            ds = _core.io._scale_ecg_for_display(ds, data_type)
             physioview.write_beat_editor_file(
                 ds, ds_fs, signal_col, 'Beat', ts_col, filename,
                 batch = batch, verbose = False)
@@ -2604,9 +2660,13 @@ def get_callbacks(app):
                     overlay_corrected = beat_correction_status[file] == 'suggested'
                     correction_map = {data_type: 'Corrected'} if overlay_corrected else None
 
-                    # Create cardiac signal subplots
+                    # Create cardiac signal subplots, showing any ECG in
+                    # microvolts as millivolts (edited data from the Beat
+                    # Editor is already in millivolts)
                     signal_plots = physioview.plot_signal(
-                        signal = signal, signal_type = data_type,
+                        signal = _core.io._scale_ecg_for_display(
+                            signal, data_type),
+                        signal_type = data_type,
                         axes = (x_axis_label, y_axis_label), fs = fs,
                         peaks_map = {data_type: 'Beat'},
                         artifacts_map = {data_type: 'Artifact'},

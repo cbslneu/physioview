@@ -366,7 +366,7 @@ layout = html.Div(id = 'main', children = [
                         html.Span('Selected filter:', id = 'selected-filter-label'),
                         html.I(className = 'fa-regular fa-circle-question',
                                 id = 'selected-filter-help'),
-                        dbc.Tooltip('Filter type is automaticallly selected based on the data type and selected beat/SCR detection method.',
+                        dbc.Tooltip('Filter type is automatically selected based on the data type and selected beat/SCR detection method.',
                                     target = 'selected-filter-help',
                                     style = {'--bs-tooltip-max-width': '225px'})
                     ]),
@@ -388,6 +388,10 @@ layout = html.Div(id = 'main', children = [
                     html.Div(id = 'lowcut-highcut-error-div', className='filter-config-error', hidden = True, children = [
                         html.Span('Lower cutoff must be less than upper cutoff.')
                     ]),
+                    html.Div(id = 'band-edges-error-div', className='filter-config-error', hidden = True, children = [
+                        html.Span('Band edges must increase from the high-pass stopband edge to the low-pass stopband edge, '
+                                  'and the low-pass stopband edge must be below half the sampling rate.')
+                    ]),
                     html.Div(id = 'lower-cutoff-div', className='filter-config-item', children = [
                         html.Span('Lower Cutoff (Hz):'),
                         dcc.Input(id = 'filter-lowcut', type = 'number',
@@ -402,6 +406,28 @@ layout = html.Div(id = 'main', children = [
                         html.Span('Filter Order:'),
                         dcc.Input(id = 'filter-order', type = 'number', step = 1,
                                     value = 2, min = 1),
+                    ]),
+                    html.Div(id = 'filter-band-edges-div', hidden = True, children = [
+                        html.Div(id = 'filter-hp-stop-div', className='filter-config-item', children = [
+                            html.Span('High-Pass Stopband Edge (Hz):'),
+                            dcc.Input(id = 'filter-hp-stop', type = 'number',
+                                        value = 0.60, min = 0.01),
+                        ]),
+                        html.Div(id = 'filter-hp-pass-div', className='filter-config-item', children = [
+                            html.Span('High-Pass Passband Edge (Hz):'),
+                            dcc.Input(id = 'filter-hp-pass', type = 'number',
+                                        value = 1.02, min = 0.01),
+                        ]),
+                        html.Div(id = 'filter-lp-pass-div', className='filter-config-item', children = [
+                            html.Span('Low-Pass Passband Edge (Hz):'),
+                            dcc.Input(id = 'filter-lp-pass', type = 'number',
+                                        value = 6.93, min = 0.01),
+                        ]),
+                        html.Div(id = 'filter-lp-stop-div', className='filter-config-item', children = [
+                            html.Span('Low-Pass Stopband Edge (Hz):'),
+                            dcc.Input(id = 'filter-lp-stop', type = 'number',
+                                        value = 10.0, min = 0.01),
+                        ]),
                     ]),
                     html.Div(id = 'filter-rp-div', className='filter-config-item', children = [
                         html.Span('Passband Ripple (dB):'),
