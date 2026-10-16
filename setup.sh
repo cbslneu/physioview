@@ -35,9 +35,12 @@ echo "Node.js $NODE_VERSION found."
 # CHECK PYTHON VERSION (3.9–3.13) ---------------------------
 echo 'Looking for a supported Python version...'
 FOUND_PY=""
-for ver in 3.13 3.12 3.11 3.10 3.9; do
-  if command -v python$ver &>/dev/null; then
-    FOUND_PY="python$ver"
+for cmd in python3.13 python3.12 python3.11 python3.10 python3.9 python3 python; do
+  if command -v "$cmd" &>/dev/null &&
+     "$cmd" -c 'import sys
+lo, hi = [tuple(map(int, v.split("."))) for v in sys.argv[1:]]
+sys.exit(0 if lo <= sys.version_info[:2] <= hi else 1)' "$MIN_PY" "$MAX_PY" &>/dev/null; then
+    FOUND_PY="$cmd"
     break
   fi
 done
@@ -64,7 +67,11 @@ else
   echo 'Virtual environment already exists.'
 fi
 
-source "$VENV_NAME/bin/activate"
+if [ -f "$VENV_NAME/Scripts/activate" ]; then
+  source "$VENV_NAME/Scripts/activate"   # Windows
+else
+  source "$VENV_NAME/bin/activate"       # macOS/Linux
+fi
 
 # INSTALL PHYSIOVIEW PACKAGE REQUIREMENTS -------------------
 pip install -r requirements.txt
