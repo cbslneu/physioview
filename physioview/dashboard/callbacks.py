@@ -1521,6 +1521,7 @@ def get_callbacks(app):
             # Initialize for uploads without IBI or ACC
             ibi, acc = None, None
             event_durations = {}
+            file_durations = {}
 
             # Get peak detector according to signal type
             if dtype in ('ECG', 'PPG'):
@@ -1718,6 +1719,9 @@ def get_callbacks(app):
                         # Write any downsampled data to '_render' folder
                         _core.io._create_render(fname, ds_data, ds_ibi, ds_acc)
 
+                    # Store each file's duration for its summary statistics
+                    file_durations[fname] = preprocessor.duration
+
                     # Update progress bar
                     perc = ((idx + 2) / total_progress) * 100
                     set_progress((perc, f'{perc:.0f}%'))
@@ -1895,7 +1899,7 @@ def get_callbacks(app):
                         beats_ix = preprocessor.peaks_ix
                         ibi = physioview.compute_ibis(
                             preprocessed, fs, beats_ix, ts_col)
-                        ibi.to_csv(temp_path / f'{file}_IBI.csv', index = False)
+                        ibi.to_csv(temp_path / f'{file.stem}_IBI.csv', index = False)
 
                         # Downsample data for rendering
                         artifacts_ix = preprocessor.artifacts_ix
@@ -1913,8 +1917,8 @@ def get_callbacks(app):
                         temp = temp_data['Temp']
                     elif 'Temp' in data.columns:
                         temp = data['Temp'].values
-                    elif (temp_path / f'{file}_TEMP.csv').exists():
-                        temperature = pd.read_csv(str(temp_path / f'{file}_TEMP.csv'))
+                    elif (temp_path / f'{file.stem}_TEMP.csv').exists():
+                        temperature = pd.read_csv(str(temp_path / f'{file.stem}_TEMP.csv'))
                         temperature.Timestamp = pd.to_datetime(temperature.Timestamp)
                         data = pd.merge(data, temperature, on = 'Timestamp',
                                         how = 'inner')
@@ -1975,6 +1979,7 @@ def get_callbacks(app):
             memory['downsampled fs'] = ds_fs if ds else fs
             memory['filename'] = filename
             memory['duration'] = preprocessor.duration
+            memory['file durations'] = file_durations
             memory['utc timestamps'] = utc_ts
             memory['event durations'] = event_durations
 
@@ -2316,53 +2321,62 @@ def get_callbacks(app):
         event = selected_event
         data_type = memory['data type']
         file_type = memory['file type']
-        signal_dur = memory['duration']
         segment_by_event = memory['segment by event']
         if any(x is None for x in (data_type, file_type, file)):
             raise PreventUpdate
 
-        # Get SQA data
-        fstem = f'{file}_{event}' if event else file
-        sqa = pd.read_csv(str(temp_path / f'{fstem}_SQA.csv'))
-
-        segments = sqa['Segment'].tolist()
         is_windowed = segment_event_by == 'windowed' and segment_by_event is True
 
-        # Set the signal duration to the event duration if segmenting by
-        # 'entire event'
-        if event and not is_windowed:
-            signal_dur = memory.get('event durations', {}).get(event, signal_dur)
+        def _summarize(subject, event_label):
+            """Compute the SQA summary table for a subject (and event)."""
+            fstem = f'{subject}_{event_label}' if event_label else subject
+            sqa = pd.read_csv(str(temp_path / f'{fstem}_SQA.csv'))
+            signal_dur = memory.get('file durations', {}).get(
+                subject, memory['duration'])
 
-        # Output signal quality table for cardiac data
-        if data_type in ('ECG', 'PPG', 'BVP'):
-            table, quality_summary = \
-                _core.visualization._cardiac_summary_table(
-                    sqa, duration = signal_dur, windowed = is_windowed,
-                    window_size = seg_size)
+            # Set the signal duration to the event duration if segmenting by
+            # 'entire event'
+            if event_label and not is_windowed:
+                signal_dur = memory.get('event durations', {}).get(
+                    fstem, signal_dur)
 
-        # Output signal quality table or EDA data
-        else:
-            eda = pd.read_csv(temp_path / f'{fstem}_EDA.csv')
-            eda_signal = eda['EDA'].to_numpy()
-            tonic_scl = compute_tonic_scl(eda_signal)
+            # Output signal quality table for cardiac data
+            if data_type in ('ECG', 'PPG', 'BVP'):
+                table, quality_summary = \
+                    _core.visualization._cardiac_summary_table(
+                        sqa, duration = signal_dur, windowed = is_windowed,
+                        window_size = seg_size)
 
-            # Generate EDA quality summary table
-            table, quality_summary = _core.visualization._eda_summary_table(
-                sqa, tonic_scl)
+            # Output signal quality table or EDA data
+            else:
+                eda = pd.read_csv(temp_path / f'{fstem}_EDA.csv')
+                eda_signal = eda['EDA'].to_numpy()
+                tonic_scl = compute_tonic_scl(eda_signal)
 
-        # Create quality_summary.txt file(s)
+                # Generate EDA quality summary table
+                table, quality_summary = \
+                    _core.visualization._eda_summary_table(sqa, tonic_scl)
+            return sqa, table, quality_summary
+
+        # Get SQA data and summary for the selected file
+        sqa, table, _ = _summarize(file, event)
+        segments = sqa['Segment'].tolist()
+
+        # Create quality_summary.txt file(s) from each file's own SQA data
         if selected_event:
-            fnames = sorted(f'{s}_{e}' for s in all_subjects.values()
-                            for e in all_events.values())
+            stems = sorted((s, e) for s in all_subjects.values()
+                           for e in all_events.values())
         else:
-            fnames = sorted(all_subjects.values())
-        for file in fnames:
-            if not (temp_path / f'{file}_SQA.csv').exists():
+            stems = sorted((s, None) for s in all_subjects.values())
+        for subject, event_label in stems:
+            fstem = f'{subject}_{event_label}' if event_label else subject
+            if not (temp_path / f'{fstem}_SQA.csv').exists():
                 continue
-            with open(str(temp_path / f'{file}_quality_summary.txt'), 'w') as f:
+            _, _, quality_summary = _summarize(subject, event_label)
+            with open(str(temp_path / f'{fstem}_quality_summary.txt'), 'w') as f:
 
                 # Add filename to the first line
-                f.write(f'File: {file}\n')
+                f.write(f'File: {fstem}\n')
 
                 for label, value in quality_summary:
                     f.write(f'{label}: {value}\n')
