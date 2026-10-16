@@ -150,8 +150,8 @@ class Filters:
         lowpass_stop: float = CHARLTON_ELIM_HIGH_FREQS['Fpass'],
         rs: float = 40,
         verbose: bool = True,
-        apply_ma: bool = False,
-        ma_window: float = 0.5
+        apply_ma: bool = True,
+        ma_window: float = 0.25
     ) -> np.ndarray:
         """
         Band-pass filter PPG data using the ppg-beats benchmarking pipeline
@@ -310,7 +310,7 @@ class Filters:
         since the filter order scales with the sampling rate."""
         spec = self.CHARLTON_ELIM_LOW_FREQS if spec is None else spec
         _, order = self._charlton_kaiserord_fir1(spec)
-        return 3 * order / self.fs
+        return 3 * (order + 1) / self.fs
 
     def _charlton_describe_response(self, n_freqs: int = 200000) -> dict:
         """Measure the -3 dB points (Hz) and filter orders of the assembled
@@ -338,7 +338,7 @@ class Filters:
             'highpass_singlepass_minus3db_hz': __minus_3db(np.abs(h_vlf)),
             'lowpass_order': vhf_order,
             'highpass_order': vlf_order,
-            'min_duration_for_highpass_s': 3 * vlf_order / self.fs,
+            'min_duration_for_highpass_s': 3 * len(vlf_taps) / self.fs,
         }
 
     def _charlton_kaiserord_fir1(self, spec: dict) -> tuple[np.ndarray, int]:
@@ -385,17 +385,17 @@ class Filters:
         # Widen the transition band up to 4 times if the signal is too short
         taps, order = self._charlton_kaiserord_fir1(spec)
         attempts = 0
-        while attempts < 4 and len(signal) <= 3 * order:
+        while attempts < 4 and len(signal) <= 3 * len(taps):
             spec['Fpass'] += 0.75 * (spec['Fpass'] - spec['Fstop'])
             taps, order = self._charlton_kaiserord_fir1(spec)
             attempts += 1
 
-        if len(signal) <= 3 * order:
+        if len(signal) <= 3 * len(taps):
             if verbose:
                 warnings.warn(
                     "Couldn't perform high-frequency filtering: signal has "
                     f'{len(signal)} samples but needs more than '
-                    f'{3 * order}.',
+                    f'{3 * len(taps)}.',
                     RuntimeWarning, stacklevel = 3)
             return signal
 
@@ -411,13 +411,13 @@ class Filters:
         eliminate very low frequencies. The signal is returned unchanged if
         it is too short."""
         taps, order = self._charlton_kaiserord_fir1(spec)
-        if len(signal) <= 3 * order:
+        if len(signal) <= 3 * len(taps):
             if verbose:
                 warnings.warn(
                     f'Signal has {len(signal)} samples '
                     f'({len(signal) / self.fs:.1f} s) but the low-frequency '
-                    f'filter needs more than {3 * order} '
-                    f'({3 * order / self.fs:.1f} s). Returning the signal '
+                    f'filter needs more than {3 * len(taps)} '
+                    f'({3 * len(taps) / self.fs:.1f} s). Returning the signal '
                     'without high-pass filtering; baseline wander has not '
                     'been removed.',
                     RuntimeWarning, stacklevel = 3)
