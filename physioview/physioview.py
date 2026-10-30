@@ -1752,12 +1752,36 @@ def process_beat_edits(
 
     processed = orig_data.copy()
     processed['Edited Beat'] = processed['Beat'].values
+    processed['editType'] = None
     beat_edits = pd.DataFrame()
     unusable_edits = pd.DataFrame()
     if 'x' in edits.columns:
         beat_edits = edits[['x', 'editType']].dropna(subset = ['x']).copy()
+        beat_edits = beat_edits[beat_edits['editType'].isin(
+            ['ADD', 'DELETE', 'VALID'])]
     if {'from', 'to'}.issubset(edits.columns):
         unusable_edits = edits.dropna(subset = ['from', 'to']).copy()
+
+    def __assign_beat_edits(keys, edit_keys, default_tol):
+        """Assign each beat edit to its single nearest row in `processed`,
+        within half the median sampling interval."""
+        sorter = np.argsort(keys, kind = 'stable')
+        keys_sorted = keys[sorter]
+        intervals = np.diff(keys_sorted)
+        tol = np.median(intervals) / 2 if len(intervals) else default_tol
+        pos = np.searchsorted(keys_sorted, edit_keys)
+        left = np.clip(pos - 1, 0, len(keys_sorted) - 1)
+        right = np.clip(pos, 0, len(keys_sorted) - 1)
+        ld = np.abs(keys_sorted[left] - edit_keys)
+        rd = np.abs(keys_sorted[right] - edit_keys)
+        pick = np.where(rd < ld, right, left)
+        matched = np.minimum(ld, rd) <= tol
+        # If several edits land on the same row, the last one saved wins
+        assigned = pd.Series(
+            beat_edits['editType'].values[matched],
+            index = processed.index[sorter[pick[matched]]])
+        assigned = assigned[~assigned.index.duplicated(keep = 'last')]
+        processed.loc[assigned.index, 'editType'] = assigned.values
 
     # Map by timestamp
     has_ts = 'Timestamp' in processed.columns
@@ -1767,18 +1791,16 @@ def process_beat_edits(
             processed['Timestamp'] = pd.to_datetime(
                 processed['Timestamp'], errors = 'coerce')
 
-        # Map timestamps of edited beats to nearest timestamp
+        # Map timestamps of edited beats to their nearest timestamps
         if not beat_edits.empty:
-            beat_edits['Timestamp'] = pd.to_datetime(
+            edit_ts = pd.to_datetime(
                 beat_edits['x'], unit = 'ms', errors = 'coerce')
-
-            # Map edited timestamps to their nearest timestamps
-            left = processed.sort_values('Timestamp')
-            right = beat_edits.sort_values(['Timestamp']).drop_duplicates(
-                subset = ['Timestamp'], keep = 'last').reset_index(drop = True)
-            processed = pd.merge_asof(
-                left, right, on = 'Timestamp', direction = 'nearest',
-                tolerance = pd.Timedelta(milliseconds = 2))
+            __assign_beat_edits(
+                processed['Timestamp'].to_numpy(
+                    'datetime64[ns]').astype('int64').astype(float),
+                edit_ts.to_numpy('datetime64[ns]').astype(
+                    'int64').astype(float),
+                default_tol = 2e6)
 
         # Record 'Unusable' portions
         if not unusable_edits.empty:
@@ -1819,18 +1841,13 @@ def process_beat_edits(
             processed['Sample'], errors = 'coerce')
         processed['Sample'] = processed['Sample'].astype('int64')
 
+        # Map edited sample indices to their nearest samples
         if not beat_edits.empty:
-            beat_edits = beat_edits[['x', 'editType']].dropna(subset = ['x']).copy()
-            beat_edits['Sample'] = pd.to_numeric(
-                beat_edits['x'], errors = 'coerce').round().astype('int64')
-
-            # Map edited sample indices to their nearest samples within 1 sample
-            left = processed.sort_values('Sample')
-            right = beat_edits.sort_values('Sample').drop_duplicates(
-                subset = 'Sample', keep = 'last')
-            processed = pd.merge_asof(
-                left, right, on = 'Sample', direction = 'nearest',
-                tolerance = 1)
+            __assign_beat_edits(
+                processed['Sample'].to_numpy(dtype = float),
+                pd.to_numeric(beat_edits['x'], errors = 'coerce').to_numpy(
+                    dtype = float),
+                default_tol = 0.5)
 
         # Record 'Unusable' portions
         if not unusable_edits.empty:
