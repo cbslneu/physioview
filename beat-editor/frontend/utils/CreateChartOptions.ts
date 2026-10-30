@@ -1,4 +1,5 @@
 import {
+  ECTOPIC_BORDER_COLOR,
   EDIT_TYPE_ADD,
   EDIT_TYPE_DELETE,
   EDIT_TYPE_UNUSABLE,
@@ -74,6 +75,7 @@ const createChartOptions = ({
   initCardiacData,
   initBeats,
   initArtifacts,
+  initEctopic,
   selectedSegment,
   allUserEdits,
   isAddMode,
@@ -191,11 +193,17 @@ const createChartOptions = ({
         const dataType = dataTypeX === "Timestamp" ? "Time" : "Sample";
         const value =
           dataType === "Time" ? formatTime(Number(this.x || 0)) : this.x;
+        const shorter = (this.point?.options as { shorter?: number | null })
+          ?.shorter;
+        const shorterLabel =
+          typeof shorter === "number"
+            ? `<br/>IBI ${shorter.toFixed(1)}% shorter`
+            : "";
         return `<b>${
           this.series.name
         }</b><br/>${dataType}: ${value} <br/>Amplitude: ${this.y?.toFixed(
           3,
-        )} mV`;
+        )} mV${shorterLabel}`;
       },
     },
     series: [
@@ -272,6 +280,43 @@ const createChartOptions = ({
         },
         visible: initArtifacts.length > 0,
         showInLegend: initArtifacts.length > 0,
+        turboThreshold: 0,
+        states: {
+          hover: {
+            enabled: false,
+          },
+          inactive: {
+            enabled: false,
+          },
+        },
+        point: {
+          events: {
+            click: function (event) {
+              if (isAddMode || isDeleteMode || isMarkValidMode) {
+                const chartClickEvent: ChartClickEvent = {
+                  point: { x: this.x, y: this.y as number },
+                  xAxis: [{ value: this.x }],
+                  yAxis: [{ value: this.y as number }],
+                  target: event.target,
+                };
+                handleChartClick(chartClickEvent);
+              }
+            },
+          },
+        },
+      },
+      {
+        name: "Potential Ectopic Beat",
+        data: initEctopic,
+        type: "scatter",
+        color: "red",
+        marker: {
+          symbol: "circle",
+          lineColor: ECTOPIC_BORDER_COLOR,
+          lineWidth: 2,
+        },
+        visible: initEctopic.length > 0,
+        showInLegend: initEctopic.length > 0,
         turboThreshold: 0,
         states: {
           hover: {

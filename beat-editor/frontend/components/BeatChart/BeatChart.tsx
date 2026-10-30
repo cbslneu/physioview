@@ -78,6 +78,9 @@ const BeatChart = ({
   const [beatArtifactData, setBeatArtifactData] = useState<ChartCoordinates[]>(
     [],
   );
+  const [beatEctopicData, setBeatEctopicData] = useState<ChartCoordinates[]>(
+    [],
+  );
   const [isAddMode, setIsAddMode] = useState(false);
   const [isDeleteMode, setIsDeleteMode] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
@@ -139,6 +142,23 @@ const BeatChart = ({
       yAxisLabel: dataTypeY,
     });
 
+    // Show potential ectopic beats in their own series, and only the
+    // remaining artifacts in the artifact series
+    const ectopicData = artifactData.filter((data) => data.Ectopic === 1);
+    const initEctopic = transformCoordinates({
+      data: ectopicData,
+      xAxisLabel: dataTypeX,
+      yAxisLabel: dataTypeY,
+    }).map((point, i) => ({
+      ...point,
+      shorter: ectopicData[i]["Ectopic Shorter"] ?? null,
+    }));
+    const displayedArtifacts = transformCoordinates({
+      data: artifactData.filter((data) => data.Ectopic !== 1),
+      xAxisLabel: dataTypeX,
+      yAxisLabel: dataTypeY,
+    });
+
     const initBeats =
       correctedAnnotatedData.length > 0
         ? correctedAnnotatedData.map((o) => ({
@@ -154,7 +174,8 @@ const BeatChart = ({
       xAxisData: segmentFilteredData.map((o) => o.Timestamp),
       initCardiacData,
       initBeats,
-      initArtifacts,
+      initArtifacts: displayedArtifacts,
+      initEctopic,
       selectedSegment,
       allUserEdits,
       isAddMode,
@@ -172,6 +193,7 @@ const BeatChart = ({
     setCardiacData(initCardiacData);
     setBeatData(initBeats);
     setBeatArtifactData(initArtifacts);
+    setBeatEctopicData(initEctopic);
   }, [
     fileData,
     allUserEdits,
@@ -220,6 +242,9 @@ const BeatChart = ({
     const isArtifactCoordinate = beatArtifactData.some(
       (point) => point.x === newX && point.y === newY,
     );
+    const isEctopicCoordinate = beatEctopicData.some(
+      (point) => point.x === newX && point.y === newY,
+    );
 
     // In Add Mode, prevent adding points that already exist in cardiacData
     if (isPanning && isAddMode && isSignal) {
@@ -243,6 +268,11 @@ const BeatChart = ({
     const updatedBeatData = [...beatData];
     const updateArtifactData = [...beatArtifactData];
 
+    // Deleting a potential ectopic beat merges its surrounding IBIs
+    if (isDeleteMode && isEctopicCoordinate) {
+      toast.warning("Potential ectopic beat deleted; surrounding IBIs will be merged");
+    }
+
     setAllUserEdits((prev) => {
       if (isDeleteMode && !(isBeatCoordinate || isArtifactCoordinate)) {
         toast.error("This is not a beat");
@@ -250,7 +280,7 @@ const BeatChart = ({
       }
 
       if (isMarkValidMode && !isArtifactCoordinate) {
-        toast.error("This is not an artifactual beat");
+        toast.error("This is not an artifact or ectopic beat");
         return prev;
       }
 

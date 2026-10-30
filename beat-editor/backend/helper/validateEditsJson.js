@@ -1,4 +1,4 @@
-const EDIT_TYPES = ["ADD", "DELETE", "UNUSABLE"];
+const EDIT_TYPES = ["ADD", "DELETE", "UNUSABLE", "VALID"];
 
 /**
  *  validateEditsJson

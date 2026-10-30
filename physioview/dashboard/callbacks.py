@@ -37,6 +37,50 @@ PPG_BEAT_DETECTORS = [
     {'label': 'ERMA (Elgendi et al., 2013)', 'value': 'erma'},
     {'label': 'HeartPy (van Gent et al., 2019)', 'value': 'adaptive_threshold'}]
 
+def _write_beat_correction_summary(
+    stem: str,
+    data_type: str,
+    fs: int,
+    artifact_method: str,
+    artifact_tol: float
+) -> None:
+    """Write 'Auto corrected', 'Edited', and artifact details to the end of a
+    file's quality summary output, replacing any previously written ones.
+    The summary table's artifact metrics are grouped with the artifact
+    totals."""
+    if data_type not in ('ECG', 'PPG', 'BVP'):
+        return
+    txt_path = temp_path / f'{stem}_quality_summary.txt'
+    signal_path = temp_path / f'{stem}_{data_type}.csv'
+    if not txt_path.exists() or not signal_path.exists():
+        return
+    signal = pd.read_csv(signal_path)
+    edited_path = temp_path / f'{stem}_edited.csv'
+    edited = pd.read_csv(edited_path) if edited_path.exists() else None
+    corrections = [
+        f'Auto corrected: '
+        f'{"YES" if "Original Beat" in signal.columns else "NO"}',
+        f'Edited: {"YES" if edited is not None else "NO"}']
+    totals = [f'{label}: {value}' for label, value in
+              _core.beat_editing._summarize_artifacts(
+                  signal, fs, artifact_method, artifact_tol, edited)]
+
+    # Remove any previously written details and set aside the summary
+    # table's artifact metrics
+    lines, table_artifacts = [], []
+    for ln in txt_path.read_text().splitlines():
+        if ln.startswith(('Auto corrected:', 'Edited:', 'Total artifacts',
+                          'Artifacts')):
+            continue
+        if 'Artifactual' in ln.split(':')[0]:
+            table_artifacts.append(ln)
+        else:
+            lines.append(ln)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    lines += [''] + corrections + [''] + totals + table_artifacts
+    txt_path.write_text('\n'.join(lines) + '\n')
+
 # TODO: Refactor into a separate module with the run_pipeline() long callback
 def _preprocess_cardiac_by_event(
     preprocessor: _core.Preprocessor,
@@ -2116,6 +2160,16 @@ def get_callbacks(app):
             ds, _, _, _, ds_fs = _core.io._downsample_data(
                 data, fs, data_type, beats_ix, artifacts_ix)
 
+            # Flag potential ectopic beats among the artifacts
+            if 'Artifact' in ds.columns:
+                ds_beats_ix = ds[ds['Beat'] == 1].index.values
+                ectopic_ix = _core.beat_editing._identify_ectopic_beats(
+                    ds_fs, ds_beats_ix, ds[ds['Artifact'] == 1].index.values)
+                ds.loc[ectopic_ix, 'Ectopic'] = 1
+                ds.loc[ectopic_ix, 'Ectopic Shorter'] = \
+                    _core.beat_editing._ectopic_shorter_pct(
+                        ds_beats_ix, ectopic_ix)
+
             # Show any ECG in microvolts as millivolts in the Beat Editor
             ds = _core.io._scale_ecg_for_display(ds, data_type)
             physioview.write_beat_editor_file(
@@ -2327,10 +2381,9 @@ def get_callbacks(app):
 
         is_windowed = segment_event_by == 'windowed' and segment_by_event is True
 
-        def _summarize(subject, event_label):
-            """Compute the SQA summary table for a subject (and event)."""
+        def _signal_duration(subject, event_label):
+            """Get the signal duration for a subject (and event)."""
             fstem = f'{subject}_{event_label}' if event_label else subject
-            sqa = pd.read_csv(str(temp_path / f'{fstem}_SQA.csv'))
             signal_dur = memory.get('file durations', {}).get(
                 subject, memory['duration'])
 
@@ -2339,6 +2392,13 @@ def get_callbacks(app):
             if event_label and not is_windowed:
                 signal_dur = memory.get('event durations', {}).get(
                     fstem, signal_dur)
+            return signal_dur
+
+        def _summarize(subject, event_label):
+            """Compute the SQA summary table for a subject (and event)."""
+            fstem = f'{subject}_{event_label}' if event_label else subject
+            sqa = pd.read_csv(str(temp_path / f'{fstem}_SQA.csv'))
+            signal_dur = _signal_duration(subject, event_label)
 
             # Output signal quality table for cardiac data
             if data_type in ('ECG', 'PPG', 'BVP'):
@@ -2375,8 +2435,14 @@ def get_callbacks(app):
             _, _, quality_summary = _summarize(subject, event_label)
             with open(str(temp_path / f'{fstem}_quality_summary.txt'), 'w') as f:
 
-                # Add filename to the first line
+                # Add filename and segment size to the first lines; a whole
+                # event or signal is one segment if no segment size is given
                 f.write(f'File: {fstem}\n')
+                segment_size = seg_size if seg_size else \
+                    _signal_duration(subject, event_label)
+                segment_size = f'{float(segment_size):.2f}' \
+                    .rstrip('0').rstrip('.')
+                f.write(f'Segment Size (s): {segment_size}\n')
 
                 for label, value in quality_summary:
                     f.write(f'{label}: {value}\n')
@@ -2625,6 +2691,8 @@ def get_callbacks(app):
                     # Remove invalid IBIs + artifacts from any 'Unusable' portions
                     if 'Unusable' in data_edited.columns:
                         unusable_ix = data_edited[data_edited.Unusable == 1].index.values
+                        ibi_edited = _core.beat_editing._remove_unusable_ibis(
+                            ibi_edited, unusable_ix)
                         breaks = np.where(np.diff(unusable_ix) > 1)[0]
                         if len(breaks) == 0:
                             starts = [unusable_ix[0]]
@@ -2636,19 +2704,13 @@ def get_callbacks(app):
                         unusable_bounds = list(zip(starts, ends))
                         for s, e in unusable_bounds:
 
-                            # Get the last valid values before 'Unusable'
-                            ibi_pre_ix = ibi_edited['IBI'].loc[:s-1].last_valid_index()
+                            # Get the last valid artifact before 'Unusable'
                             artif_pre_ix = data_edited['Artifact'].loc[:s-1].last_valid_index()
-                            if ibi_pre_ix is not None:
-                                ibi_edited.loc[ibi_pre_ix] = np.nan
                             if artif_pre_ix is not None:
                                 data_edited.loc[artif_pre_ix, 'Artifact'] = np.nan
 
-                            # Get the first valid values after 'Unusable'
-                            ibi_post_ix = ibi_edited['IBI'].loc[e+1:].first_valid_index()
+                            # Get the first valid artifact after 'Unusable'
                             artif_post_ix = data_edited['Artifact'].loc[e+1:].first_valid_index()
-                            if ibi_post_ix is not None:
-                                ibi_edited.loc[ibi_post_ix] = np.nan
                             if artif_post_ix is not None:
                                 data_edited.loc[artif_post_ix, 'Artifact'] = np.nan
 
@@ -2670,6 +2732,22 @@ def get_callbacks(app):
                         seg_number = selected_segment,
                         seg_size = segment_size)
 
+                    # Highlight potential ectopic beats among the artifacts
+                    unusable_ix = data_edited[data_edited['Unusable'] == 1] \
+                        .index.values if 'Unusable' in data_edited.columns \
+                        else None
+                    ectopic_ix = _core.beat_editing._identify_ectopic_beats(
+                        fs, data_edited_beats_ix,
+                        data_edited[data_edited['Artifact'] == 1].index.values,
+                        unusable_ix)
+                    ectopic_x = data_edited.loc[ectopic_ix, x_axis_label].values
+                    signal_plots = _core.visualization._highlight_ectopic_beats(
+                        signal_plots, ectopic_x)
+                    signal_plots = _core.visualization._label_ectopic_ibis(
+                        signal_plots, ectopic_x,
+                        _core.beat_editing._ectopic_shorter_pct(
+                            data_edited_beats_ix, ectopic_ix))
+
                 else:
                     overlay_corrected = beat_correction_status[file] == 'suggested'
                     correction_map = {data_type: 'Corrected'} if overlay_corrected else None
@@ -2689,6 +2767,21 @@ def get_callbacks(app):
                         ibi_corrected = ibi_corrected,
                         seg_number = selected_segment,
                         seg_size = segment_size)
+
+                    # Highlight potential ectopic beats among the artifacts
+                    if 'Artifact' in signal.columns:
+                        beats_ix = signal[signal['Beat'] == 1].index.values
+                        ectopic_ix = _core.beat_editing._identify_ectopic_beats(
+                            fs, beats_ix,
+                            signal[signal['Artifact'] == 1].index.values)
+                        ectopic_x = signal.loc[ectopic_ix, x_axis_label].values
+                        signal_plots = \
+                            _core.visualization._highlight_ectopic_beats(
+                                signal_plots, ectopic_x)
+                        signal_plots = _core.visualization._label_ectopic_ibis(
+                            signal_plots, ectopic_x,
+                            _core.beat_editing._ectopic_shorter_pct(
+                                beats_ix, ectopic_ix))
 
                 for trace in signal_plots.data:
                     if trace.name == y_axis_label and y_axis_label == 'Filtered':
@@ -2840,6 +2933,8 @@ def get_callbacks(app):
             State('event-dropdown', 'value'),
             State('event-dropdown', 'options'),
             State('memory-db', 'data'),
+            State('artifact-method', 'value'),
+            State('artifact-tol', 'value'),
         ],
         background = True,
         running = [
@@ -2858,7 +2953,7 @@ def get_callbacks(app):
     )
     def export_summary(set_progress, n, done, export_mode, export_type,
                        selected_subject, all_subjects, selected_event,
-                       all_events, memory):
+                       all_events, memory, artifact_method, artifact_tol):
         """Export the SQA summary file and confirm the export."""
         if ctx.triggered_id in ('close-export', 'close-export2'):
             set_progress((0, ''))
@@ -2867,27 +2962,11 @@ def get_callbacks(app):
             data_type = memory['data type']
 
             def _augment_quality_summary(stem):
-                """Append 'Auto corrected' and 'Edited' details to a file's
-                quality summary output."""
-                if data_type not in ('ECG', 'PPG', 'BVP'):
-                    return
-                txt_path = temp_path / f'{stem}_quality_summary.txt'
-                if not txt_path.exists():
-                    return
-
-                # Check whether beats were edited or auto-corrected
-                signal_path = temp_path / f'{stem}_{data_type}.csv'
-                auto_corrected = False
-                if signal_path.exists():
-                    cols = pd.read_csv(signal_path, nrows = 0).columns
-                    auto_corrected = 'Original Beat' in cols
-                edited = (temp_path / f'{stem}_edited.csv').exists()
-                lines = [
-                    ln for ln in txt_path.read_text().rstrip('\n').splitlines()
-                    if not ln.startswith(('Auto corrected:', 'Edited:'))]
-                lines.append(f'\nAuto corrected: {"YES" if auto_corrected else "NO"}')
-                lines.append(f'Edited: {"YES" if edited else "NO"}')
-                txt_path.write_text('\n'.join(lines) + '\n')
+                """Add beat correction details to a file's quality summary
+                output."""
+                _write_beat_correction_summary(
+                    stem, data_type, int(memory['fs']), artifact_method,
+                    artifact_tol)
 
             if export_mode == 'Single':
                 file = f'{selected_subject}_{selected_event}' if selected_event \
@@ -3302,7 +3381,9 @@ def get_callbacks(app):
             State('feature-window-size', 'value'),
             State('feature-step-size', 'value'),
             State('postprocess-export-mode', 'value'),
-            State('postprocess-export-type', 'value')
+            State('postprocess-export-type', 'value'),
+            State('artifact-method', 'value'),
+            State('artifact-tol', 'value')
         ],
         background = True,
         running = [
@@ -3320,7 +3401,8 @@ def get_callbacks(app):
     )
     def postprocess_data(set_progress, n, memory, selected_subject,
                          all_subjects, selected_event, all_events, outputs,
-                         window_size, step_size, export_mode, export_fmt):
+                         window_size, step_size, export_mode, export_fmt,
+                         artifact_method, artifact_tol):
         """Run the data postprocessing pipeline based on the user-selected
         output types and postprocessing export mode and format."""
         if len(outputs) == 0 or (export_mode is None) or (export_fmt is None):
@@ -3395,6 +3477,10 @@ def get_callbacks(app):
                 data.rename(columns = {'Beat': 'Auto Corrected Beat'},
                             inplace = True)
 
+            # Flag potential ectopic beats among the artifacts
+            if data_type in ('ECG', 'BVP', 'PPG'):
+                data = _core.beat_editing._flag_ectopic_beats(data, fs_full)
+
             has_edits = False
             has_corrections = False
             if data_type in ('ECG', 'BVP', 'PPG'):
@@ -3419,6 +3505,7 @@ def get_callbacks(app):
                     deletions_ix = np.array([], dtype = int)
                     additions_ix = np.array([], dtype = int)
                     unusable_ix = np.array([], dtype = int)
+                    validated_ix = np.array([], dtype = int)
 
                     # Map edited beats to original sampling rate
                     mapped_edits_ix = _core.beat_editing._map_beat_edits(
@@ -3438,6 +3525,11 @@ def get_callbacks(app):
                             'Unusable').eq(1)].index.values
                     mapped_unusable_ix = _core.beat_editing._map_beat_edits(
                         unusable_ix, beat_editor_fs, fs_full)
+                    if 'Validated Beat' in edited.columns:
+                        validated_ix = edited[edited.get(
+                            'Validated Beat').eq(1)].index.values
+                    mapped_validated_ix = _core.beat_editing._map_beat_edits(
+                        validated_ix, beat_editor_fs, fs_full)
 
                     # Record edited beats in original data
                     data.loc[mapped_edits_ix, 'Edited Beat'] = 1
@@ -3445,6 +3537,8 @@ def get_callbacks(app):
                         data.loc[mapped_deletions_ix, 'Deleted Beat'] = 1
                     if mapped_additions_ix.size:
                         data.loc[mapped_additions_ix, 'Added Beat'] = 1
+                    if mapped_validated_ix.size:
+                        data.loc[mapped_validated_ix, 'Validated Beat'] = 1
                     if mapped_unusable_ix.size:
                         data.loc[mapped_unusable_ix, 'Unusable'] = 1
 
@@ -3479,9 +3573,9 @@ def get_callbacks(app):
                         beats_col = 'Original Beat'
                     col_order = ['Segment', ts_col, data_type, 'Filtered',
                                  beats_col, 'Original Artifact', 'Artifact',
-                                 'Auto Corrected Beat',
+                                 'Ectopic Beat', 'Auto Corrected Beat',
                                  'Deleted Beat',  'Added Beat',
-                                 'Unusable', 'Edited Beat']
+                                 'Validated Beat', 'Unusable', 'Edited Beat']
                     order = [c for c in col_order if c in data.columns]
                     data = data[order]
 
@@ -3505,14 +3599,23 @@ def get_callbacks(app):
                                 beats_col = 'Original Beat'
                             else:
                                 beats_col = 'Beat'
+                            data = _core.beat_editing._flag_ectopic_beats(
+                                data, fs_full)
                             col_order = ['Segment', ts_col, data_type,
                                          'Filtered', beats_col,
                                          'Original Artifact', 'Artifact',
-                                         'Auto Corrected Beat', 'Edited Beat']
+                                         'Ectopic Beat', 'Auto Corrected Beat',
+                                         'Edited Beat']
                             order = [c for c in col_order if c in data.columns]
                             data = data[order]
-                            data.to_csv(sig_path, index = False)
-                            out.append(sig_path)
+
+                            # Write a separate export copy so the temp signal
+                            # file keeps its 'Beat' column
+                            export_dir = temp_path / '_export'
+                            export_dir.mkdir(exist_ok = True)
+                            export_path = export_dir / sig_path.name
+                            data.to_csv(export_path, index = False)
+                            out.append(export_path)
                     else:
                         out.append(sig_path)
 
@@ -3530,18 +3633,8 @@ def get_callbacks(app):
                         # Remove first IBI after each 'unusable' portion
                         if 'Unusable' in data.columns:
                             unus_ix = data[data.Unusable == 1].index.values
-                            diffs = np.diff(unus_ix)
-                            unus_ends = unus_ix[np.where(diffs > 1)[0]]
-                            unus_ends = np.append(unus_ends, unus_ix[-1])
-                            edited_ibi_ix = edited_ibi[
-                                ~pd.isna(edited_ibi.IBI)].index.values
-                            rem = []
-                            for ix in unus_ends:
-                                pos = np.searchsorted(
-                                    edited_ibi_ix, ix, side = 'right')
-                                if pos < len(edited_ibi_ix):
-                                    rem.append(edited_ibi_ix[pos])
-                            edited_ibi.loc[rem, 'IBI'] = np.nan
+                            edited_ibi = _core.beat_editing._remove_unusable_ibis(
+                                edited_ibi, unus_ix)
 
                         # Rewrite IBI data to temp_path
                         edited_ibi.to_csv(str(temp_path / f'{s}_IBI.csv'),
@@ -3598,13 +3691,8 @@ def get_callbacks(app):
 
             # ------------------ Signal Quality Metrics ------------------
             if want_sqa:
-                if data_type in ('ECG', 'PPG', 'BVP'):
-                    sqa_txt_path = temp_path / f'{s}_quality_summary.txt'
-                    c = 'YES' if 'Auto Corrected Beat' in data.columns else 'NO'
-                    e = 'YES' if has_edits else 'NO'
-                    with open(sqa_txt_path, 'a') as f:
-                        f.write(f'\nAuto corrected: {c}')
-                        f.write(f'\nEdited: {e}')
+                _write_beat_correction_summary(
+                    s, data_type, fs_full, artifact_method, artifact_tol)
                 for p in [temp_path / f'{s}_SQA.csv',
                           temp_path / f'{s}_quality_summary.txt']:
                     if p.exists():

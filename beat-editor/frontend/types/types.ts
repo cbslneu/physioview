@@ -2,6 +2,8 @@ export interface Beat {
   Artifact: number | null;
   Beat: number | null;
   Corrected?: number | null;
+  Ectopic?: number | null;
+  "Ectopic Shorter"?: number | null;
   Sample?: number;
   Segment: string;
   Signal: number;
@@ -26,6 +28,10 @@ export interface ChartCoordinates {
   y: number;
 }
 
+export interface EctopicCoordinates extends ChartCoordinates {
+  shorter: number | null;
+}
+
 export interface ChartClickEvent {
   point: {
     x: number;
@@ -45,6 +51,7 @@ export interface ChartOptions {
   initCardiacData: ChartCoordinates[];
   initBeats: ChartCoordinates[];
   initArtifacts: ChartCoordinates[];
+  initEctopic: EctopicCoordinates[];
   selectedSegment: string;
   allUserEdits: (SavedBeat | SegmentObj)[];
   isAddMode: boolean;

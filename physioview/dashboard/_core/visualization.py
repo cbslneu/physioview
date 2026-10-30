@@ -48,14 +48,14 @@ def _cardiac_summary_table(
         artifact_n = sqa_df['N Artifact'].mean()
         data = [
             ('Average Heart Rate (bpm)', f'{avg_hr}'),
-            ('Average N Detected Beats',
+            ('Average N Detected Beats/Segment',
              f'{avg_beats:.2f}' if isinstance(avg_beats, (int, float))
              else f'{avg_beats}'),
-            ('Average N Missing Beats', f'{missing_n:.2f}'),
-            ('Average N Artifactual Beats', f'{artifact_n:.2f}'),
+            ('Average N Missing Beats/Segment', f'{missing_n:.2f}'),
+            ('Average N Artifactual Beats/Segment', f'{artifact_n:.2f}'),
             ('% Invalid Segments', invalid_prop),
-            ('Average % Missing Beats', avg_missing),
-            ('Average % Artifactual Beats', avg_artifact),
+            ('Average % Missing Beats/Segment', avg_missing),
+            ('Average % Artifactual Beats/Segment', avg_artifact),
         ]
     else:
         missing_n = len(sqa_df.loc[sqa_df['N Missing'] > 0])
@@ -164,6 +164,72 @@ def _blank_fig(context) -> go.Figure:
                                        size = 14,
                                        color = '#3a4952'),
                            x = 0.5, y = 0.5, showarrow = False)
+    return fig
+
+def _highlight_ectopic_beats(
+    fig: go.Figure,
+    ectopic_x: np.ndarray,
+    border_color: str = '#55475f'
+) -> go.Figure:
+    """Show potential ectopic beats as artifact markers with a
+    different-color border, in their own trace. Ectopic beats are removed
+    from the artifact trace, which is hidden from the legend if no other
+    artifacts remain."""
+    artifact_trace = next(
+        (t for t in fig.data if t.name == 'Potential Artifact'), None)
+    if artifact_trace is None or artifact_trace.x is None:
+        return fig
+    x = np.asarray(artifact_trace.x)
+    y = np.asarray(artifact_trace.y)
+    is_ectopic = pd.Series(x).isin(pd.Series(ectopic_x)).to_numpy()
+    if not is_ectopic.any():
+        return fig
+    fig.add_trace(go.Scatter(
+        x = x[is_ectopic],
+        y = y[is_ectopic],
+        name = 'Potential Ectopic Beat',
+        mode = 'markers',
+        showlegend = True,
+        marker = dict(color = artifact_trace.marker.color,
+                      size = artifact_trace.marker.size,
+                      line = dict(color = border_color, width = 2)),
+        hovertemplate = '<b>Potential Ectopic Beat</b><extra></extra>',
+        xaxis = artifact_trace.xaxis,
+        yaxis = artifact_trace.yaxis))
+
+    # Keep only the remaining (non-ectopic) beats in the artifact trace
+    artifact_trace.x = x[~is_ectopic]
+    artifact_trace.y = y[~is_ectopic]
+    artifact_trace.showlegend = bool((~is_ectopic).any())
+
+    # Place the ectopic trace right after the artifact trace in the legend
+    traces = list(fig.data)
+    ectopic_trace = traces.pop()
+    traces.insert(traces.index(artifact_trace) + 1, ectopic_trace)
+    fig.data = traces
+    return fig
+
+def _label_ectopic_ibis(
+    fig: go.Figure,
+    ectopic_x: np.ndarray,
+    shorter_pct: np.ndarray
+) -> go.Figure:
+    """Add how much shorter (%) each potential ectopic beat's IBI is than the
+    preceding IBI to its IBI hover label."""
+    ibi_trace = next((t for t in fig.data if t.name == 'IBI'), None)
+    if ibi_trace is None or ibi_trace.x is None or len(ectopic_x) == 0:
+        return fig
+
+    pct = pd.Series(np.asarray(shorter_pct), index = pd.Index(ectopic_x))
+    pct = pct[~pct.index.duplicated()]
+    x = pd.Series(np.asarray(ibi_trace.x))
+    labels = x.map(pct).map(
+        lambda p: f'<br>{p:.1f}% shorter' if pd.notna(p) else '')
+    if (labels == '').all():
+        return fig
+    ibi_trace.customdata = labels.to_numpy()
+    ibi_trace.hovertemplate = \
+        '<b>IBI</b>: %{y:.2f} ms%{customdata}<extra></extra>'
     return fig
 
 def _localize_fig_times(fig: go.Figure, tz: str) -> go.Figure:

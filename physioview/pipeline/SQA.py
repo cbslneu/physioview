@@ -498,6 +498,72 @@ class Cardio:
                 'or \'both\'.')
         return artifacts_ix
 
+    def identify_ectopic(
+        self,
+        beats_ix: np.ndarray,
+        threshold: float = 0.8
+    ) -> np.ndarray:
+        """
+        Identify locations of potential ectopic beats in cardiovascular data.
+
+        A beat is flagged as potentially ectopic if the interbeat interval
+        (IBI) ending at that beat is shorter than a given proportion of the
+        preceding IBI, i.e., the beat occurs prematurely. The pause following
+        a premature beat (i.e., an IBI longer than the one preceding the
+        premature beat) is not used as the reference for the next IBI;
+        instead, that IBI is compared against the IBI preceding the premature
+        beat, so that normal beats after a compensatory pause are not flagged.
+
+        Parameters
+        ----------
+        beats_ix : array_like
+            An array containing the indices of detected beats.
+        threshold : float, optional
+            The proportion of the preceding IBI below which the current IBI
+            is considered premature; by default, 0.8 (i.e., an IBI more than
+            20% shorter than the preceding IBI is flagged).
+
+        Returns
+        -------
+        ectopic_ix : array_like
+            An array containing the indices of potential ectopic beats.
+
+        Notes
+        -----
+        Ectopic beats disrupt the normal sinus rhythm and should be removed or
+        edited prior to heart rate variability (HRV) analysis (Task Force of
+        the European Society of Cardiology and the North American Society of
+        Pacing and Electrophysiology, 1996).
+
+        References
+        ----------
+        Malik et al. (1996). Heart rate variability: Standards of measurement,
+        physiological interpretation, and clinical use. European Heart Journal,
+        17(3), 354–381.
+        """
+        beats_ix = np.asarray(beats_ix)
+        if len(beats_ix) < 3:
+            return np.array([], dtype = beats_ix.dtype)
+
+        # Derive IBIs from beat indices
+        ibis = (np.diff(beats_ix) / self.fs) * 1000
+
+        # Flag IBIs that are shorter than the threshold of the reference IBI
+        premature = np.zeros(len(ibis), dtype = bool)
+        ref_ibis = np.full(len(ibis), np.nan)
+        for n in range(1, len(ibis)):
+
+            # Skip the pause after a premature beat as the reference IBI
+            if n >= 2 and premature[n - 2] and ibis[n - 1] > ref_ibis[n - 2]:
+                ref_ibis[n] = ref_ibis[n - 2]
+            else:
+                ref_ibis[n] = ibis[n - 1]
+            premature[n] = ibis[n] < threshold * ref_ibis[n]
+
+        # Each IBI ends at a beat
+        ectopic_ix = beats_ix[1:][premature]
+        return ectopic_ix
+
     def get_missing(
         self, 
         data: pd.DataFrame,
