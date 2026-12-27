@@ -1,3 +1,5 @@
+"""Legacy helpers. The dashboard now uses physioview.dashboard._core."""
+
 import zipfile
 from typing import Callable, Optional, Union
 from pathlib import Path
